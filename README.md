@@ -1,10 +1,10 @@
 # Currency Converter Pro
 
-Chrome Manifest V3 extension that detects prices in page text and shows inline conversions in the user's preferred currency.
+A Manifest V3 extension for Chrome, Firefox, and Safari on macOS. It detects prices in page text and shows inline conversions in the user's preferred currency.
 
 The extension never sends page text to an external service.
 
-This extension is not published on the Chrome Web Store yet, so for now it must be installed locally as an unpacked extension during development or personal use.
+The extension is available for local installation from this repository.
 
 ## Screenshots
 
@@ -39,28 +39,29 @@ If you want to keep the repository public, forkable, and curated:
 ## Features
 
 - Converts detected prices for `USD`, `EUR`, `GBP`, `JPY`, `CNY`, and `KRW`, including compact notation such as `¥7.2M`, full-width yen (`￥`), and Chinese yuan formats such as `CN¥100` and `99 元`
-- Keeps exchange rates in the service worker's 10-minute cache, with snapshots in `chrome.storage.local`
+- Keeps exchange rates in a 10-minute background cache, with snapshots in `storage.local`
 - Processes matching text nodes in batches, then watches added or edited page regions
 - Leaves unsupported or ambiguous amounts unchanged instead of converting part of a number
 - Preserves page edits when they replace text previously converted by the extension
-- Tracks completed conversions in `chrome.storage.sync`; the service worker serializes updates from multiple tabs
+- Tracks completed conversions in `storage.sync` and serializes updates from multiple tabs
 
 ## Privacy
 
 - The content script does not call external APIs directly.
 - Only exchange-rate requests are sent by `background.js`.
 - No page text is sent to external services.
-- User preferences and conversion stats are stored in `chrome.storage.sync`.
-- Exchange-rate cache snapshots are stored in `chrome.storage.local`.
+- User preferences and conversion stats are stored in `storage.sync`. Safari keeps these values on the device.
+- Exchange-rate cache snapshots are stored in `storage.local`.
 - The content script runs on top-level `http/https` documents, leaves embedded frames and editable fields alone, and does not use `innerHTML`.
 
 ## Project Structure
 
-- `manifest.json`: extension wiring, permissions, popup, content script, service worker
+- `manifest.json`: shared extension configuration, including the background entry points
+- `background-worker.js`: service worker entry point for Chrome
 - `content.js`: DOM scanning, price detection, and inline conversion
 - `background.js`: exchange-rate fetches, cache persistence, and cross-context messages
 - `popup.html` / `popup.js`: settings UI and manual actions
-- `utils.js`: small shared helpers for error handling and storage wrappers
+- `utils.js`: shared extension API and error handling
 
 ## Settings
 
@@ -72,11 +73,11 @@ If you want to keep the repository public, forkable, and curated:
 
 ## Installation
 
-1. Clone or download this repository.
-2. Open `chrome://extensions/`.
-3. Enable Developer mode.
-4. Click `Load unpacked`.
-5. Select this project directory.
+Clone or download this repository. All three browsers use the files in the same project directory.
+
+- **Chrome 121 or later.** Open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked**, and select this project directory.
+- **Firefox 121 or later.** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `manifest.json`. Firefox removes it when you restart. [Firefox installation guide](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)
+- **Safari on macOS.** In **Safari → Settings → Advanced**, enable **Show features for web developers**. In the **Developer** settings tab, click **Add Temporary Extension…** and select this directory. Follow any prompts for unsigned extensions and grant access to the websites you want to convert. Safari removes it when you quit or after 24 hours. [Safari installation guide](https://developer.apple.com/documentation/safariservices/running-your-safari-web-extension)
 
 ## Usage
 
@@ -98,7 +99,7 @@ The parser accepts decimal points and comma or space thousands groups, for examp
 
 ## External APIs
 
-The service worker retrieves rates from `https://api.frankfurter.dev/v1`.
+The background script retrieves rates from `https://api.frankfurter.dev/v1`.
 
 If no valid rate is available for a detected currency, that amount remains unchanged. A manual `Process` request reports a failure when no requested rates can be obtained.
 
@@ -116,6 +117,7 @@ Run syntax checks on the runtime files:
 ```sh
 node --check content.js
 node --check background.js
+node --check background-worker.js
 node --check popup.js
 node --check utils.js
 ```
@@ -124,7 +126,7 @@ If you change `manifest.json`, also validate that it remains valid JSON.
 
 ### Manual QA
 
-Reload the unpacked extension in Chrome and verify:
+Reload the extension and refresh the test tabs in Chrome, Firefox, and Safari. Verify that:
 
 1. The popup opens and saves settings.
 2. `Process` works on the active tab.
@@ -132,7 +134,7 @@ Reload the unpacked extension in Chrome and verify:
 4. Currency conversion still works on a dynamic page.
 5. Ambiguous formats remain unchanged, while `CN¥7.2M` converts only once.
 6. No obvious duplicate rewrites or processing loops appear.
-7. No errors appear in the page console or service-worker console.
+7. No errors appear in the page console or the extension's background console.
 
 ## Chrome Extension References
 

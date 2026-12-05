@@ -20,12 +20,19 @@
     {
       "matches": ["http://*/*", "https://*/*"],
       "exclude_matches": ["*://*.google.com/search*", "*://*.bing.com/search*"],
-      "js": ["content.js"],
+      "js": ["utils.js", "content.js"],
       "run_at": "document_idle"
     }
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background-worker.js",
+    "scripts": ["utils.js", "background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "currency-converter-pro@pmfb.github.io",
+      "strict_min_version": "121.0"
+    }
   },
   "icons": {
     "48": "icon_48x48.png",
