@@ -72,12 +72,6 @@
   const nodeState = new WeakMap();
   const dirtyRoots = new Set();
 
-  function getErrorMessage(error) {
-    if (!error) return "Unknown error";
-    if (typeof error === "string") return error;
-    return error && error.message ? String(error.message) : String(error);
-  }
-
   function isContextInvalidatedError(error) {
     return getErrorMessage(error).includes("Extension context invalidated");
   }
@@ -106,7 +100,7 @@
     }
 
     try {
-      return chrome.runtime.sendMessage(message).catch((error) => {
+      return extensionApi.runtime.sendMessage(message).catch((error) => {
         if (markContextInvalidated(error)) {
           return null;
         }
@@ -142,7 +136,7 @@
     }
 
     try {
-      return await chrome.storage.sync.get(keys);
+      return await extensionApi.storage.sync.get(keys);
     } catch (error) {
       if (markContextInvalidated(error)) {
         return {};
@@ -598,7 +592,7 @@
     observeMutations();
   }
 
-  chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+  extensionApi.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     switch (request.action) {
       case "reprocess":
         (async () => {
@@ -619,15 +613,19 @@
     }
   });
 
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  extensionApi.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "sync") {
       return;
     }
 
-    if (changes.currency || changes.compactMode) {
+    const { currency, compactMode, autoProcess } = changes;
+    if (
+      currency?.oldValue !== currency?.newValue ||
+      compactMode?.oldValue !== compactMode?.newValue
+    ) {
       resetProcessedState();
       runAutoProcessing();
-    } else if (changes.autoProcess?.newValue === true) {
+    } else if (autoProcess?.oldValue !== true && autoProcess?.newValue === true) {
       fullScanPending = true;
       runAutoProcessing();
     }

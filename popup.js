@@ -12,10 +12,9 @@ const reprocessText = document.getElementById("reprocessText");
 const resetStatsButton = document.getElementById("resetStats");
 const versionText = document.getElementById("versionText");
 const hasExtensionApis =
-  typeof chrome !== "undefined" &&
-  !!chrome.runtime?.id &&
-  !!chrome.storage?.sync &&
-  !!chrome.tabs;
+  !!extensionApi?.runtime?.id &&
+  !!extensionApi.storage?.sync &&
+  !!extensionApi.tabs;
 const FALLBACK_VERSION = "1.0.0";
 
 const DEFAULT_SETTINGS = {
@@ -110,7 +109,7 @@ async function getActiveTab() {
     return null;
   }
 
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tabs = await extensionApi.tabs.query({ active: true, currentWindow: true });
   return tabs[0] || null;
 }
 
@@ -172,7 +171,7 @@ async function saveSetting(key, value) {
   }
 
   const result = await safeStorageOperation(() =>
-    chrome.storage.sync.set({ [key]: value })
+    extensionApi.storage.sync.set({ [key]: value })
   );
 
   if (result === null) {
@@ -198,7 +197,7 @@ async function loadSettings() {
 
   try {
     const settings = await safeStorageOperation(() =>
-      chrome.storage.sync.get([
+      extensionApi.storage.sync.get([
         "currency",
         "msgTimeout",
         "autoProcess",
@@ -231,7 +230,7 @@ async function loadSettings() {
 
 async function resetStats() {
   try {
-    const response = await chrome.runtime.sendMessage({ action: "resetStats" });
+    const response = await extensionApi.runtime.sendMessage({ action: "resetStats" });
     if (!response?.ok) {
       throw new Error(response?.error || "Unable to reset statistics.");
     }
@@ -297,8 +296,8 @@ function updateVersionLabel() {
   }
 
   const runtimeVersion =
-    hasExtensionApis && typeof chrome.runtime?.getManifest === "function"
-      ? chrome.runtime.getManifest().version
+    hasExtensionApis && typeof extensionApi.runtime?.getManifest === "function"
+      ? extensionApi.runtime.getManifest().version
       : FALLBACK_VERSION;
 
   versionText.textContent = `v${runtimeVersion || FALLBACK_VERSION}`;
@@ -360,7 +359,7 @@ reprocessButton.addEventListener("click", async () => {
       return;
     }
 
-    const response = await chrome.tabs.sendMessage(tab.id, { action: "reprocess" });
+    const response = await extensionApi.tabs.sendMessage(tab.id, { action: "reprocess" });
     if (!response?.ok) {
       throw new Error(response?.error || "Unable to process this page.");
     }
@@ -387,7 +386,7 @@ clearCacheButton.addEventListener("click", async () => {
   clearCacheButton.disabled = true;
 
   try {
-    const workerResponse = await chrome.runtime.sendMessage({
+    const workerResponse = await extensionApi.runtime.sendMessage({
       action: "clearBackgroundCaches",
     });
 
@@ -398,7 +397,7 @@ clearCacheButton.addEventListener("click", async () => {
     const tab = await getActiveTab();
     let pageCleared = false;
     if (tab && tab.id && isSupportedUrl(tab.url)) {
-      const pageResponse = await chrome.tabs.sendMessage(tab.id, {
+      const pageResponse = await extensionApi.tabs.sendMessage(tab.id, {
         action: "clearCache",
       }).catch(() => null);
       pageCleared = pageResponse?.ok === true;
@@ -427,8 +426,8 @@ if (resetStatsButton) {
   });
 }
 
-if (hasExtensionApis && chrome.storage.onChanged) {
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+if (hasExtensionApis && extensionApi.storage.onChanged) {
+  extensionApi.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === "sync" && changes.stats) {
       stats = normalizeStats(changes.stats.newValue);
       updateStatsDisplay();
