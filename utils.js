@@ -1,4 +1,5 @@
-// Small service-worker helpers loaded through `importScripts`.
+// Fall back to chrome for versions that predate the browser namespace.
+const extensionApi = globalThis.browser ?? globalThis.chrome;
 
 function getErrorMessage(error) {
   if (!error) return "Unknown error";
@@ -10,15 +11,3 @@ function getErrorMessage(error) {
     return "Unknown error";
   }
 }
-
-async function loadFromStorage(keys) {
-  return chrome.storage.local.get(keys);
-}
-
-async function saveToStorage(obj) {
-  await chrome.storage.local.set(obj);
-}
-
-this.getErrorMessage = getErrorMessage;
-this.loadFromStorage = loadFromStorage;
-this.saveToStorage = saveToStorage;
