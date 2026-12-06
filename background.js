@@ -1,5 +1,3 @@
-importScripts("utils.js");
-
 class RateLimiter {
   constructor(maxRequests = 10, windowMs = 60000) {
     this.requests = [];
@@ -56,7 +54,7 @@ const CURRENCY_APIS = [
 ];
 
 async function initializeDefaultSettings() {
-  const stored = await chrome.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
+  const stored = await extensionApi.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
   const missingEntries = Object.entries(DEFAULT_SETTINGS).filter(
     ([key]) => typeof stored[key] === "undefined"
   );
@@ -66,7 +64,7 @@ async function initializeDefaultSettings() {
   }
 
   const missingSettings = Object.fromEntries(missingEntries);
-  await chrome.storage.sync.set(missingSettings);
+  await extensionApi.storage.sync.set(missingSettings);
 }
 
 async function persistRateCache() {
@@ -77,7 +75,7 @@ async function persistRateCache() {
     }
 
     const write = cacheWriteQueue.then(() =>
-      saveToStorage({ [RATE_CACHE_STORAGE_KEY]: snapshot })
+      extensionApi.storage.local.set({ [RATE_CACHE_STORAGE_KEY]: snapshot })
     );
     cacheWriteQueue = write.catch(() => {});
     await write;
@@ -88,7 +86,7 @@ async function persistRateCache() {
 
 async function rehydrateRateCache() {
   try {
-    const stored = await loadFromStorage([RATE_CACHE_STORAGE_KEY]);
+    const stored = await extensionApi.storage.local.get([RATE_CACHE_STORAGE_KEY]);
     const snapshot = stored && stored[RATE_CACHE_STORAGE_KEY];
 
     if (!Array.isArray(snapshot)) {
@@ -206,17 +204,17 @@ async function clearBackgroundCaches() {
   }
 
   await cacheWriteQueue;
-  await chrome.storage.local.remove(RATE_CACHE_STORAGE_KEY);
+  await extensionApi.storage.local.remove(RATE_CACHE_STORAGE_KEY);
 }
 
 function updateStats(update) {
   const operation = statsQueue.then(async () => {
-    const stored = await chrome.storage.sync.get(["stats"]);
+    const stored = await extensionApi.storage.sync.get(["stats"]);
     const current = Number.isFinite(stored.stats?.conversions)
       ? stored.stats.conversions
       : 0;
     const conversions = update(current);
-    await chrome.storage.sync.set({ stats: { conversions } });
+    await extensionApi.storage.sync.set({ stats: { conversions } });
     return conversions;
   });
   statsQueue = operation.catch(() => {});
@@ -225,13 +223,13 @@ function updateStats(update) {
 
 const rateCacheReady = rehydrateRateCache();
 
-chrome.runtime.onInstalled.addListener(() => {
+extensionApi.runtime.onInstalled.addListener(() => {
   initializeDefaultSettings().catch((error) => {
     console.warn("Failed to initialize default settings:", getErrorMessage(error));
   });
 });
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+extensionApi.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "getRates") {
     const payload = request.payload || {};
     const fromCurrencies = Array.isArray(payload.fromCurrencies)
