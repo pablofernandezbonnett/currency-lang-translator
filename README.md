@@ -24,6 +24,8 @@ Pick a currency in the popup. By default, prices convert as pages load and as ne
 
 Formats like `$1,234.56` and `¥7.2M` work. A plain `¥` means Japanese yen. For Chinese yuan, use a marker like `CN¥`, `CNY`, or `RMB`. The extension skips prices with decimal commas or periods as thousands separators, such as `€1.234,56`. It also skips prices split across separate pieces of page text. If it can't get a rate, it leaves the price as it is.
 
+The extension limits how much it scans at once. On busy pages, some prices may be missed during a burst of updates. Click **Process** to scan the current page again. Very long pieces of text and text that already looks converted are skipped.
+
 ## Privacy
 
 Page text stays in your browser. The extension sends currency codes such as `JPY` and `EUR` to request a rate. It stores rates locally and saves your settings and conversion count in the browser. In Safari, those settings and counts stay on the device. [Frankfurter exchange rates](https://frankfurter.dev/)

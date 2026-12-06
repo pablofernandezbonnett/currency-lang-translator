@@ -34,13 +34,24 @@ const CACHE_DURATION = 10 * 60 * 1000;
 const API_BACKOFF_DURATION = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 5000;
 const RATE_CACHE_STORAGE_KEY = "rateCacheSnapshot";
+const STATS_BATCH_DELAY_MS = 250;
+const MAX_STATS_WAITERS = 128;
 
 const apiRateLimiter = new RateLimiter(15, 60000);
 const rateCache = new Map();
+const requestsInFlight = new Map();
 let cacheGeneration = 0;
-let cacheWriteQueue = Promise.resolve();
-let statsQueue = Promise.resolve();
+let rateCacheDirty = false;
+let rateCacheWrite = null;
+let pendingStats = null;
+let statsWriting = false;
+let statsTimer = null;
 const SUPPORTED_CURRENCIES = new Set(["USD", "EUR", "GBP", "JPY", "CNY", "KRW"]);
+const RATE_CACHE_KEYS = new Set(
+  [...SUPPORTED_CURRENCIES].flatMap((from) =>
+    [...SUPPORTED_CURRENCIES].filter((to) => to !== from).map((to) => `${from}_${to}`)
+  )
+);
 
 const CURRENCY_APIS = [
   {
@@ -67,21 +78,29 @@ async function initializeDefaultSettings() {
   await extensionApi.storage.sync.set(missingSettings);
 }
 
-async function persistRateCache() {
-  try {
-    const snapshot = [];
-    for (const [key, value] of rateCache.entries()) {
-      snapshot.push({ key, value });
-    }
-
-    const write = cacheWriteQueue.then(() =>
-      extensionApi.storage.local.set({ [RATE_CACHE_STORAGE_KEY]: snapshot })
-    );
-    cacheWriteQueue = write.catch(() => {});
-    await write;
-  } catch (error) {
-    console.warn("Failed to persist rate cache:", getErrorMessage(error));
+function persistRateCache() {
+  if (!rateCacheWrite && rateCacheDirty) {
+    rateCacheWrite = (async () => {
+      await Promise.resolve();
+      try {
+        while (rateCacheDirty) {
+          rateCacheDirty = false;
+          const snapshot = Array.from(rateCache, ([key, value]) => ({ key, value }));
+          if (snapshot.length > 0) {
+            await extensionApi.storage.local.set({ [RATE_CACHE_STORAGE_KEY]: snapshot });
+          } else {
+            await extensionApi.storage.local.remove(RATE_CACHE_STORAGE_KEY);
+          }
+        }
+      } catch (error) {
+        rateCacheDirty = true;
+        throw error;
+      } finally {
+        rateCacheWrite = null;
+      }
+    })();
   }
+  return rateCacheWrite;
 }
 
 async function rehydrateRateCache() {
@@ -94,10 +113,10 @@ async function rehydrateRateCache() {
     }
 
     const now = Date.now();
-    for (const item of snapshot) {
+    for (const item of snapshot.slice(0, RATE_CACHE_KEYS.size)) {
       if (
         item &&
-        item.key &&
+        RATE_CACHE_KEYS.has(item.key) &&
         item.value &&
         Number.isFinite(item.value.rate) &&
         item.value.rate > 0 &&
@@ -135,14 +154,25 @@ async function fetchJsonWithTimeout(url) {
 
 async function fetchRateForCurrency(fromCurrency, toCurrency) {
   await rateCacheReady;
-  const generation = cacheGeneration;
-
   const cacheKey = `${fromCurrency}_${toCurrency}`;
   const cached = rateCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
     return { rate: cached.rate };
   }
 
+  if (!requestsInFlight.has(cacheKey)) {
+    const request = fetchFreshRate(fromCurrency, toCurrency, cacheKey, cacheGeneration)
+      .finally(() => {
+        if (requestsInFlight.get(cacheKey) === request) {
+          requestsInFlight.delete(cacheKey);
+        }
+      });
+    requestsInFlight.set(cacheKey, request);
+  }
+  return requestsInFlight.get(cacheKey);
+}
+
+async function fetchFreshRate(fromCurrency, toCurrency, cacheKey, generation) {
   const errors = [];
 
   for (const api of CURRENCY_APIS) {
@@ -170,7 +200,7 @@ async function fetchRateForCurrency(fromCurrency, toCurrency) {
         if (generation === cacheGeneration) {
           api.disabledUntil = 0;
           rateCache.set(cacheKey, { rate, timestamp: Date.now() });
-          await persistRateCache();
+          rateCacheDirty = true;
         }
         return { rate };
       } catch (error) {
@@ -198,27 +228,66 @@ async function clearBackgroundCaches() {
   cacheGeneration += 1;
   await rateCacheReady;
   rateCache.clear();
+  requestsInFlight.clear();
 
   for (const api of CURRENCY_APIS) {
     api.disabledUntil = 0;
   }
 
-  await cacheWriteQueue;
-  await extensionApi.storage.local.remove(RATE_CACHE_STORAGE_KEY);
+  rateCacheDirty = true;
+  await persistRateCache();
 }
 
-function updateStats(update) {
-  const operation = statsQueue.then(async () => {
+function enqueueStats(count, sendResponse) {
+  pendingStats ??= { count: 0, reset: false, replies: [] };
+  if (pendingStats.replies.length >= MAX_STATS_WAITERS) {
+    sendResponse({ error: "Statistics are busy." });
+    return false;
+  }
+
+  if (count === null) {
+    pendingStats.count = 0;
+    pendingStats.reset = true;
+  } else {
+    pendingStats.count = Math.min(Number.MAX_SAFE_INTEGER, pendingStats.count + count);
+  }
+  pendingStats.replies.push(sendResponse);
+  scheduleStatsWrite();
+  return true;
+}
+
+function scheduleStatsWrite() {
+  if (!pendingStats || statsWriting || statsTimer !== null) {
+    return;
+  }
+  statsTimer = setTimeout(writeStats, pendingStats.reset ? 0 : STATS_BATCH_DELAY_MS);
+}
+
+async function writeStats() {
+  statsTimer = null;
+  statsWriting = true;
+  const batch = pendingStats;
+  pendingStats = null;
+  let response;
+
+  try {
     const stored = await extensionApi.storage.sync.get(["stats"]);
-    const current = Number.isFinite(stored.stats?.conversions)
+    const current = !batch.reset && Number.isSafeInteger(stored.stats?.conversions)
       ? stored.stats.conversions
       : 0;
-    const conversions = update(current);
+    const conversions = Math.min(Number.MAX_SAFE_INTEGER, current + batch.count);
     await extensionApi.storage.sync.set({ stats: { conversions } });
-    return conversions;
-  });
-  statsQueue = operation.catch(() => {});
-  return operation;
+    response = { ok: true, conversions };
+  } catch (error) {
+    response = { error: getErrorMessage(error) };
+  } finally {
+    statsWriting = false;
+    scheduleStatsWrite();
+  }
+
+  for (const reply of batch.replies) {
+    reply(response);
+  }
 }
 
 const rateCacheReady = rehydrateRateCache();
@@ -266,6 +335,12 @@ extensionApi.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
       }
 
+      try {
+        await persistRateCache();
+      } catch (error) {
+        console.warn("Failed to persist rate cache:", getErrorMessage(error));
+      }
+
       if (Object.keys(rates).length > 0) {
         sendResponse({
           rates,
@@ -297,17 +372,11 @@ extensionApi.runtime.onMessage.addListener((request, sender, sendResponse) => {
       sendResponse({ error: "Invalid conversion count." });
       return false;
     }
-    updateStats((current) => current + count)
-      .then((conversions) => sendResponse({ ok: true, conversions }))
-      .catch((error) => sendResponse({ error: getErrorMessage(error) }));
-    return true;
+    return enqueueStats(count, sendResponse);
   }
 
   if (request.action === "resetStats") {
-    updateStats(() => 0)
-      .then(() => sendResponse({ ok: true }))
-      .catch((error) => sendResponse({ error: getErrorMessage(error) }));
-    return true;
+    return enqueueStats(null, sendResponse);
   }
 
   return false;
