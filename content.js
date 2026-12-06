@@ -1,7 +1,16 @@
 (async () => {
   const PROCESS_DELAY_MS = 1000;
-  const MAX_PROCESS_TARGETS = 200;
-  const MAX_DIRTY_ROOTS = 200;
+  const MAX_DIRTY_ROOTS = 512;
+  const MAX_MUTATION_ENTRIES = 2048;
+  const MAX_SCAN_DEPTH = 256;
+  const MAX_SCAN_STEPS = 100000;
+  const MAX_NODES_PER_BATCH = 240;
+  const MAX_BATCH_MS = 8;
+  const MAX_TEXT_LENGTH = 4096;
+  const MAX_BATCH_CHARACTERS = 16384;
+  const RATE_REQUEST_TIMEOUT_MS = 60000;
+  const CONVERTED_PRICE_PATTERN = /≈ [€$£¥₩][0-9]/;
+  const DEFAULT_SETTINGS = { autoProcess: true, compactMode: false, currency: "EUR" };
   const NUMBER_PATTERN_FRAGMENT =
     "(?:[0-9]{1,3}(?:[,\\s][0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?";
   const AMOUNT_WITH_SUFFIX_PATTERN_FRAGMENT =
@@ -61,89 +70,71 @@
     "INPUT",
   ]);
 
-  let isProcessing = false;
-  let mutationObserver = null;
-  let processingQueue = Promise.resolve();
-  let pendingProcessing = false;
-  let fullScanPending = true;
-  let stateVersion = 0;
-  let extensionContextInvalidated = false;
-
-  const nodeState = new WeakMap();
-  const dirtyRoots = new Set();
-
-  function isContextInvalidatedError(error) {
-    return getErrorMessage(error).includes("Extension context invalidated");
+  if (!initializeSecurity()) {
+    return;
   }
 
+  const nodeState = new WeakMap();
+  const lastWrite = new WeakMap();
+  const dirtyRoots = new Set();
+  let settings = {};
+  let settingsLoaded = false;
+  let mutationObserver;
+  let observedBody;
+  let activeScan = null;
+  let scanController;
+  let activeScanRestores = false;
+  let manualOperation = false;
+  let fullScanPending = false;
+  let restorePending = false;
+  let extensionContextInvalidated = false;
+  let processTimeout = null;
+  let statsInFlight = false;
+  let pendingConversions = 0;
+
   function markContextInvalidated(error) {
-    if (!isContextInvalidatedError(error)) {
+    if (!getErrorMessage(error).includes("Extension context invalidated")) {
       return false;
     }
 
     extensionContextInvalidated = true;
-    mutationObserver?.disconnect();
+    scanController?.abort();
+    stopObserving();
     return true;
   }
 
-  function isMissingMessageResponseError(error) {
-    const message = getErrorMessage(error);
-    return (
-      message.includes("The message port closed before a response was received") ||
-      message.includes("Could not establish connection. Receiving end does not exist")
-    );
-  }
-
-  function sendRuntimeMessage(message, { expectResponse = true } = {}) {
-    if (extensionContextInvalidated) {
-      return Promise.resolve(null);
-    }
-
+  async function sendRuntimeMessage(message) {
     try {
-      return extensionApi.runtime.sendMessage(message).catch((error) => {
-        if (markContextInvalidated(error)) {
-          return null;
-        }
-
-        if (!expectResponse && isMissingMessageResponseError(error)) {
-          return null;
-        }
-
-        if (expectResponse) {
-          throw error;
-        }
-
-        console.warn("Runtime message failed:", getErrorMessage(error));
-        return null;
-      });
+      return await extensionApi.runtime.sendMessage(message);
     } catch (error) {
-      if (markContextInvalidated(error)) {
-        return Promise.resolve(null);
-      }
-
-      if (expectResponse) {
-        return Promise.reject(error);
-      }
-
-      console.warn("Runtime message failed:", getErrorMessage(error));
-      return Promise.resolve(null);
-    }
-  }
-
-  async function getSyncStorage(keys) {
-    if (extensionContextInvalidated) {
-      return {};
-    }
-
-    try {
-      return await extensionApi.storage.sync.get(keys);
-    } catch (error) {
-      if (markContextInvalidated(error)) {
-        return {};
-      }
-
+      markContextInvalidated(error);
       throw error;
     }
+  }
+
+  function flushStats() {
+    if (statsInFlight || pendingConversions === 0 || extensionContextInvalidated) {
+      return;
+    }
+
+    const count = pendingConversions;
+    pendingConversions = 0;
+    statsInFlight = true;
+    sendRuntimeMessage({ action: "incrementStats", count })
+      .then((response) => {
+        if (!response?.ok) {
+          console.warn("Could not record conversions:", response?.error);
+        }
+      })
+      .catch((error) => {
+        if (!extensionContextInvalidated) {
+          console.warn("Could not record conversions:", getErrorMessage(error));
+        }
+      })
+      .finally(() => {
+        statsInFlight = false;
+        flushStats();
+      });
   }
 
   function initializeSecurity() {
@@ -171,96 +162,32 @@
     return true;
   }
 
-  function observeMutations() {
-    mutationObserver?.observe(document.body, {
-      childList: true,
-      characterData: true,
-      subtree: true,
-    });
-  }
-
-  function withoutObserving(callback) {
-    mutationObserver?.disconnect();
+  async function requestExchangeRates(fromCurrencies, toCurrency, signal) {
+    let timeout;
+    let cancel;
     try {
-      return callback();
-    } finally {
-      if (!extensionContextInvalidated && document.body) {
-        observeMutations();
-      }
-    }
-  }
-
-  function resetProcessedState() {
-    if (!document.body) {
-      return;
-    }
-
-    stateVersion += 1;
-    fullScanPending = true;
-    withoutObserving(() => {
-      walkTextNodes(document.body, (node) => {
-        const state = nodeState.get(node);
-        if (!state) {
-          return;
-        }
-
-        if (node.nodeValue === state.processedText) {
-          node.nodeValue = state.originalText;
-        } else if (node.nodeValue.includes(state.processedText)) {
-          node.nodeValue = node.nodeValue.replace(
-            state.processedText,
-            state.originalText
+      const response = await Promise.race([
+        sendRuntimeMessage({
+          action: "getRates",
+          payload: { fromCurrencies, toCurrency },
+        }),
+        new Promise((_, reject) => {
+          cancel = () => reject(new Error("Processing was interrupted."));
+          signal.addEventListener("abort", cancel, { once: true });
+          timeout = setTimeout(
+            () => reject(new Error("Exchange-rate request timed out.")),
+            RATE_REQUEST_TIMEOUT_MS
           );
-        } else if (node.nodeValue.includes("≈")) {
-          return;
-        }
-        nodeState.delete(node);
-      });
-    });
-  }
-
-  async function requestExchangeRates(fromCurrencies, toCurrency) {
-    if (!Array.isArray(fromCurrencies) || fromCurrencies.length === 0) {
-      return {};
-    }
-
-    const rates = {};
-    const currenciesToFetch = fromCurrencies.filter((currency) => {
-      if (currency === toCurrency) {
-        rates[currency] = 1;
-        return false;
-      }
-      return true;
-    });
-
-    if (currenciesToFetch.length === 0) {
-      return rates;
-    }
-
-    try {
-      const response = await sendRuntimeMessage({
-        action: "getRates",
-        payload: { fromCurrencies: currenciesToFetch, toCurrency },
-      });
-
-      if (!response || response.error || !response.rates) {
-        if (Object.keys(rates).length > 0) {
-          console.warn("Exchange-rate warning:", response?.error || "Provider unavailable");
-          return rates;
-        }
+        }),
+      ]);
+      if (!response?.rates || response.error) {
         throw new Error(response?.error || "Unable to fetch exchange rates.");
       }
-
-      Object.assign(rates, response.rates);
-
-      if (response.warning) {
-        console.warn("Exchange-rate warning:", response.warning);
-      }
-    } catch (error) {
-      throw new Error(`Failed to request exchange rates: ${getErrorMessage(error)}`);
+      return response;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      clearTimeout(timeout);
     }
-
-    return rates;
   }
 
   function getUserCurrencySymbol(currency) {
@@ -304,13 +231,21 @@
     return Number.isFinite(amount) ? amount : null;
   }
 
+  function followsNumber(text, index) {
+    let previous = index - 1;
+    while (previous >= 0 && /\s/.test(text[previous])) {
+      previous -= 1;
+    }
+    return previous >= 0 && /[0-9]/.test(text[previous]);
+  }
+
   function findCurrencyMatches(text) {
     const matches = [];
     for (const [currency, pattern] of Object.entries(CURRENCY_PATTERNS)) {
       for (const match of text.matchAll(pattern)) {
         if (
           /^[0-9]/.test(match[0]) &&
-          /[0-9]\s*$/.test(text.slice(0, match.index))
+          followsNumber(text, match.index)
         ) {
           continue;
         }
@@ -365,305 +300,435 @@
     return { text: result + text.slice(cursor), count };
   }
 
-  function walkTextNodes(root, visitor) {
-    if (!root) {
-      return;
+  function skipSubtree(node) {
+    return node.nodeType === Node.ELEMENT_NODE &&
+      (SKIPPED_TAGS.has(node.tagName) || node.isContentEditable);
+  }
+
+  function isInScope(node) {
+    const body = document.body;
+    if (!body?.contains(node)) {
+      return false;
     }
 
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const parent = node.parentElement;
-        if (!parent || parent.isContentEditable) {
-          return NodeFilter.FILTER_REJECT;
+    let depth = 0;
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      if (skipSubtree(parent)) {
+        return false;
+      }
+      if (++depth > MAX_SCAN_DEPTH) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function* walkNodes(root) {
+    let node = root;
+    let depth = 0;
+    const siblings = [];
+    while (root.isConnected && (node || siblings.length > 0)) {
+      if (!node) {
+        ({ node, depth } = siblings.pop());
+        yield null;
+        continue;
+      }
+
+      const current = node;
+      const sibling = node === root ? null : node.nextSibling;
+      if (root.contains(node) && depth < MAX_SCAN_DEPTH && !skipSubtree(node) && node.firstChild) {
+        if (sibling) {
+          siblings.push({ node: sibling, depth });
         }
-
-        for (let element = parent; element; element = element.parentElement) {
-          if (SKIPPED_TAGS.has(element.tagName)) {
-            return NodeFilter.FILTER_REJECT;
-          }
-        }
-
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
-
-    let currentNode;
-    while ((currentNode = walker.nextNode())) {
-      visitor(currentNode);
+        node = node.firstChild;
+        depth += 1;
+      } else {
+        node = sibling;
+      }
+      yield current;
     }
   }
 
-  function getSourceText(node) {
-    const currentText = node.nodeValue || "";
-    if (currentText.trim().length < 2) {
+  function writeText(node, value) {
+    lastWrite.set(node, value);
+    node.nodeValue = value;
+  }
+
+  function recoverOriginalText(text, state) {
+    const index = text.indexOf(state.processedText);
+    if (index < 0 || index !== text.lastIndexOf(state.processedText)) {
+      return null;
+    }
+
+    return text.slice(0, index) + state.originalText +
+      text.slice(index + state.processedText.length);
+  }
+
+  function getSourceText(node, restore) {
+    const current = node.nodeValue;
+    if (current.length > MAX_BATCH_CHARACTERS) {
       return null;
     }
 
     const state = nodeState.get(node);
-    if (!state) {
-      return currentText;
+    if (state) {
+      if (current === state.processedText && !restore) {
+        return null;
+      }
+      const original = recoverOriginalText(current, state);
+      if (original !== null) {
+        if (restore) {
+          writeText(node, original);
+          nodeState.delete(node);
+        }
+        return CONVERTED_PRICE_PATTERN.test(original) ? null : original;
+      }
+      if (CONVERTED_PRICE_PATTERN.test(current)) {
+        return null;
+      }
+      nodeState.delete(node);
     }
-    if (currentText === state.processedText) {
-      return null;
-    }
-    if (currentText.includes(state.processedText)) {
-      return currentText.replace(state.processedText, state.originalText);
-    }
-    return currentText.includes("≈") ? null : currentText;
+
+    return CONVERTED_PRICE_PATTERN.test(current) ? null : current;
   }
 
-  function collectProcessTargets(roots) {
+  function collectBatch(walker, restore, convert, currency, remaining) {
     const targets = [];
-    const seen = new Set();
-    const currencies = new Set();
+    let characters = 0;
+    let done = false;
+    let steps = 0;
+    const deadline = performance.now() + MAX_BATCH_MS;
 
-    for (const root of roots) {
-      walkTextNodes(root, (node) => {
-        if (seen.has(node)) {
-          return;
-        }
-        seen.add(node);
+    while (steps < remaining && steps < MAX_NODES_PER_BATCH) {
+      steps += 1;
+      const next = walker.next();
+      if (next.done) {
+        done = true;
+        break;
+      }
 
-        const sourceText = getSourceText(node);
-        if (!sourceText) {
-          return;
+      const node = next.value;
+      if (node?.nodeType === Node.TEXT_NODE && isInScope(node)) {
+        const source = getSourceText(node, restore);
+        if (convert && source && source.length <= MAX_TEXT_LENGTH) {
+          characters += source.length;
+          const matches = findCurrencyMatches(source).filter((match) => match.currency !== currency);
+          if (matches.length > 0) {
+            targets.push({ node, current: node.nodeValue, source, matches });
+          }
         }
+      }
 
-        const matches = findCurrencyMatches(sourceText);
-        if (matches.length === 0) {
-          return;
-        }
-
-        for (const match of matches) {
-          currencies.add(match.currency);
-        }
-        targets.push({ node, currentText: node.nodeValue, sourceText, matches });
-      });
+      if (characters >= MAX_BATCH_CHARACTERS || performance.now() >= deadline) {
+        break;
+      }
     }
-
-    return { targets, currencies: [...currencies] };
+    return { targets, done, steps };
   }
 
-  async function runCurrencyConversion() {
-    if (isProcessing) {
-      pendingProcessing = true;
-      return processingQueue;
-    }
+  function yieldToPage() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
 
-    isProcessing = true;
-    processingQueue = (async () => {
-      try {
-        const version = stateVersion;
-        const roots = fullScanPending
-          ? [document.body]
-          : [...dirtyRoots].filter((root) => root.isConnected);
-        fullScanPending = false;
-        dirtyRoots.clear();
+  async function scan(roots, { restore, convert }, signal) {
+    const currency = settings.currency || DEFAULT_SETTINGS.currency;
+    const compactMode = settings.compactMode === true;
+    const rates = {};
+    const requested = new Set();
+    let conversions = 0;
+    let remaining = MAX_SCAN_STEPS;
+    let rateError;
 
-        const { targets, currencies } = collectProcessTargets(roots);
-        if (targets.length === 0) {
-          return { ok: true, conversions: 0 };
-        }
-        const settings = await getSyncStorage(["currency", "compactMode"]);
-        const userCurrency = settings.currency || "EUR";
-        const compactMode = settings.compactMode === true;
-        const rates = await requestExchangeRates(
-          currencies.filter((currency) => currency !== userCurrency),
-          userCurrency
-        );
-
-        if (version !== stateVersion) {
-          fullScanPending = true;
-          pendingProcessing = true;
-          return { ok: false, error: "Settings changed during processing." };
+    try {
+      for (const root of roots) {
+        if (!isInScope(root)) {
+          continue;
         }
 
-        let conversions = 0;
-        let interrupted = false;
-        for (let start = 0; start < targets.length; start += MAX_PROCESS_TARGETS) {
-          if (version !== stateVersion) {
-            fullScanPending = true;
-            pendingProcessing = true;
-            interrupted = true;
+        const walker = walkNodes(root);
+        let done = false;
+        while (!done && remaining > 0 && !signal.aborted) {
+          const batch = collectBatch(walker, restore, convert, currency, remaining);
+          remaining -= batch.steps;
+          done = batch.done;
+          const missing = new Set();
+          for (const { matches } of batch.targets) {
+            for (const match of matches) {
+              if (!requested.has(match.currency)) {
+                missing.add(match.currency);
+                requested.add(match.currency);
+              }
+            }
+          }
+
+          if (missing.size > 0) {
+            try {
+              const response = await requestExchangeRates([...missing], currency, signal);
+              Object.assign(rates, response.rates);
+              if (response.warning) {
+                console.warn("Exchange-rate warning:", response.warning);
+              }
+            } catch (error) {
+              rateError = error;
+            }
+          }
+
+          if (signal.aborted) {
             break;
           }
-          withoutObserving(() => {
-            for (const target of targets.slice(start, start + MAX_PROCESS_TARGETS)) {
-              if (!target.node.isConnected || target.node.nodeValue !== target.currentText) {
-                continue;
-              }
-              const result = convertCurrencies(
-                target.sourceText,
-                target.matches,
-                rates,
-                userCurrency,
-                compactMode
-              );
-              if (result.count === 0) {
-                continue;
-              }
-              target.node.nodeValue = result.text;
-              nodeState.set(target.node, {
-                originalText: target.sourceText,
-                processedText: result.text,
-              });
+          for (const { node, current, source, matches } of batch.targets) {
+            if (node.nodeValue !== current || !isInScope(node)) {
+              continue;
+            }
+            if (source !== current && matches.some(({ currency }) => !rates[currency])) {
+              continue;
+            }
+            const result = convertCurrencies(source, matches, rates, currency, compactMode);
+            if (result.count === 0 || result.text.length > MAX_BATCH_CHARACTERS) {
+              continue;
+            }
+            if (result.text !== current) {
+              writeText(node, result.text);
               conversions += result.count;
             }
-          });
-          if (start + MAX_PROCESS_TARGETS < targets.length) {
-            await new Promise((resolve) => setTimeout(resolve, 0));
+            nodeState.set(node, { originalText: source, processedText: result.text });
+          }
+          if (!done || roots.length > 1) {
+            await yieldToPage();
           }
         }
 
-        if (conversions > 0) {
-          sendRuntimeMessage(
-            { action: "incrementStats", count: conversions },
-            { expectResponse: false }
-          );
+        if (signal.aborted) {
+          return { ok: false, error: "Processing was interrupted." };
         }
-        return interrupted
-          ? { ok: false, error: "Settings changed during processing." }
-          : { ok: true, conversions };
-      } catch (error) {
-        console.error("Error in runCurrencyConversion:", error);
-        return { ok: false, error: getErrorMessage(error) };
-      } finally {
-        isProcessing = false;
-        if (pendingProcessing) {
-          pendingProcessing = false;
-          setTimeout(() => runAutoProcessing(), 0);
+        if (remaining === 0) {
+          break;
         }
       }
-    })();
 
-    return processingQueue;
+      return rateError && conversions === 0
+        ? { ok: false, error: getErrorMessage(rateError) }
+        : { ok: true, conversions };
+    } finally {
+      pendingConversions = Math.min(Number.MAX_SAFE_INTEGER, pendingConversions + conversions);
+      flushStats();
+    }
   }
 
-  function runAutoProcessing() {
-    getSyncStorage(["autoProcess"])
-      .then(({ autoProcess }) => {
-        if (autoProcess !== false) {
-          runCurrencyConversion();
-        } else {
-          dirtyRoots.clear();
-          fullScanPending = true;
-        }
-      })
-      .catch((error) => {
-        console.warn("Error reading autoProcess setting:", getErrorMessage(error));
+  function startScan(roots, options) {
+    scanController = new AbortController();
+    activeScanRestores = options.restore;
+    activeScan = scan(roots, options, scanController.signal)
+      .catch((error) => ({ ok: false, error: getErrorMessage(error) }))
+      .finally(() => {
+        activeScan = null;
+        activeScanRestores = false;
+        scanController = null;
+        scheduleProcessing();
       });
+    return activeScan;
   }
 
-  let processTimeout = null;
-  function scheduleProcessing() {
-    if (processTimeout) {
+  function takeDirtyRoots() {
+    const roots = [...dirtyRoots].filter((root) => {
+      let depth = 0;
+      for (let parent = root.parentNode; parent; parent = parent.parentNode) {
+        if (dirtyRoots.has(parent) || ++depth > MAX_SCAN_DEPTH) {
+          return false;
+        }
+      }
+      return true;
+    });
+    dirtyRoots.clear();
+    return roots;
+  }
+
+  function scheduleProcessing(delay = PROCESS_DELAY_MS) {
+    if (processTimeout !== null || activeScan || manualOperation || !settingsLoaded ||
+        extensionContextInvalidated || (!fullScanPending && dirtyRoots.size === 0)) {
       return;
     }
+
     processTimeout = setTimeout(() => {
       processTimeout = null;
-      runAutoProcessing();
-    }, PROCESS_DELAY_MS);
+      const roots = fullScanPending ? [document.body] : takeDirtyRoots();
+      dirtyRoots.clear();
+      const restore = restorePending;
+      fullScanPending = false;
+      restorePending = false;
+      startScan(roots, { restore, convert: settings.autoProcess !== false });
+    }, delay);
   }
 
-  function initializeObservers() {
+  function stopObserving() {
+    mutationObserver?.disconnect();
+    observedBody = null;
+    clearTimeout(processTimeout);
+    processTimeout = null;
+    dirtyRoots.clear();
+  }
+
+  function startObserving() {
+    if (mutationObserver) {
+      return;
+    }
+
     mutationObserver = new MutationObserver((records) => {
-      if (fullScanPending) {
-        scheduleProcessing();
-        return;
+      if (observedBody !== document.body) {
+        observedBody = document.body;
+        scanController?.abort();
+        restorePending ||= activeScanRestores;
+        fullScanPending = true;
+        dirtyRoots.clear();
       }
-      for (const record of records) {
+
+      for (const root of dirtyRoots) {
+        if (!root.isConnected) {
+          dirtyRoots.delete(root);
+        }
+      }
+      let remaining = MAX_MUTATION_ENTRIES;
+      recordsLoop: for (const record of records) {
+        if (dirtyRoots.size >= MAX_DIRTY_ROOTS || --remaining < 0) {
+          break;
+        }
+
         if (record.type === "characterData") {
-          dirtyRoots.add(record.target.parentElement);
-        } else {
-          for (const added of record.addedNodes) {
-            dirtyRoots.add(added.nodeType === Node.TEXT_NODE ? added.parentElement : added);
+          const node = record.target;
+          if (lastWrite.get(node) !== node.nodeValue && observedBody?.contains(node)) {
+            lastWrite.delete(node);
+            dirtyRoots.add(node);
+          }
+        } else if (observedBody?.contains(record.target)) {
+          for (const node of record.addedNodes) {
+            if (--remaining < 0) {
+              break recordsLoop;
+            }
+            if (node.nodeType === Node.ELEMENT_NODE || node.nodeType === Node.TEXT_NODE) {
+              dirtyRoots.add(node);
+              if (dirtyRoots.size >= MAX_DIRTY_ROOTS) {
+                break;
+              }
+            }
           }
         }
       }
-      dirtyRoots.delete(null);
-      if (dirtyRoots.size > 0) {
-        if (dirtyRoots.size > MAX_DIRTY_ROOTS) {
-          fullScanPending = true;
-          dirtyRoots.clear();
-        }
-        scheduleProcessing();
-      }
+      scheduleProcessing();
     });
-    observeMutations();
+    observePage();
+  }
+
+  function observePage() {
+    observedBody = document.body;
+    mutationObserver.observe(document.documentElement, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  }
+
+  function applySettings(changes) {
+    const restart = Object.hasOwn(changes, "currency") || Object.hasOwn(changes, "compactMode");
+    const toggled = Object.hasOwn(changes, "autoProcess");
+
+    if (toggled && settings.autoProcess === false) {
+      stopObserving();
+      if (!manualOperation) {
+        scanController?.abort();
+        restorePending ||= activeScanRestores;
+        fullScanPending = restorePending;
+      }
+    } else if (toggled) {
+      if (mutationObserver) {
+        observePage();
+      } else {
+        startObserving();
+      }
+      fullScanPending = true;
+    }
+
+    if (restart) {
+      scanController?.abort();
+      restorePending = true;
+      fullScanPending = true;
+    }
+
+    scheduleProcessing(0);
+  }
+
+  async function loadSettings() {
+    const stored = await extensionApi.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
+    settings = { ...DEFAULT_SETTINGS, ...stored, ...settings };
+    settingsLoaded = true;
+    if (settings.autoProcess !== false) {
+      startObserving();
+      fullScanPending = true;
+      scheduleProcessing(0);
+    }
+  }
+
+  async function processManually(convert) {
+    if (manualOperation) {
+      return { ok: false, error: "A manual operation is already running." };
+    }
+
+    manualOperation = true;
+    scanController?.abort();
+    clearTimeout(processTimeout);
+    processTimeout = null;
+    try {
+      await settingsReady;
+      if (extensionContextInvalidated) {
+        return { ok: false, error: "The extension context is no longer available." };
+      }
+      if (!settingsLoaded) {
+        await loadSettings();
+      }
+      await activeScan;
+      dirtyRoots.clear();
+      fullScanPending = false;
+      restorePending = false;
+      return await startScan([document.body], { restore: true, convert });
+    } finally {
+      manualOperation = false;
+      scheduleProcessing();
+    }
   }
 
   extensionApi.runtime.onMessage.addListener((request, _sender, sendResponse) => {
-    switch (request.action) {
-      case "reprocess":
-        (async () => {
-          await processingQueue;
-          resetProcessedState();
-          sendResponse(await runCurrencyConversion());
-        })().catch((error) => sendResponse({ ok: false, error: getErrorMessage(error) }));
-        return true;
-      case "clearCache":
-        (async () => {
-          await processingQueue;
-          resetProcessedState();
-          sendResponse({ ok: true });
-        })().catch((error) => sendResponse({ ok: false, error: getErrorMessage(error) }));
-        return true;
-      default:
-        return false;
+    if (request.action !== "reprocess" && request.action !== "clearCache") {
+      return false;
     }
+    processManually(request.action === "reprocess")
+      .then(sendResponse)
+      .catch((error) => {
+        markContextInvalidated(error);
+        sendResponse({ ok: false, error: getErrorMessage(error) });
+      });
+    return true;
   });
 
   extensionApi.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "sync") {
+    if (areaName !== "sync" || extensionContextInvalidated) {
       return;
     }
 
-    const { currency, compactMode, autoProcess } = changes;
-    if (
-      currency?.oldValue !== currency?.newValue ||
-      compactMode?.oldValue !== compactMode?.newValue
-    ) {
-      resetProcessedState();
-      runAutoProcessing();
-    } else if (autoProcess?.oldValue !== true && autoProcess?.newValue === true) {
-      fullScanPending = true;
-      runAutoProcessing();
+    const updates = {};
+    for (const [key, fallback] of Object.entries(DEFAULT_SETTINGS)) {
+      const change = changes[key];
+      if (change && change.oldValue !== change.newValue) {
+        updates[key] = change.newValue ?? fallback;
+      }
+    }
+    Object.assign(settings, updates);
+    if (settingsLoaded && Object.keys(updates).length > 0) {
+      applySettings(updates);
     }
   });
 
-  window.addEventListener("error", (event) => {
-    if (markContextInvalidated(event.error || event.message)) {
-      return;
+  const settingsReady = loadSettings().catch((error) => {
+    if (!markContextInvalidated(error)) {
+      console.warn("Error reading conversion settings:", getErrorMessage(error));
     }
-
-    console.error("Content script error:", event.error);
   });
-
-  window.addEventListener("unhandledrejection", (event) => {
-    if (markContextInvalidated(event.reason)) {
-      return;
-    }
-
-    console.error("Unhandled content promise rejection:", event.reason);
-  });
-
-  if (!initializeSecurity()) {
-    return;
-  }
-
-  const initialRun = () => {
-    if (!document.body) {
-      return;
-    }
-
-    initializeObservers();
-
-    runAutoProcessing();
-  };
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initialRun, { once: true });
-  } else {
-    initialRun();
-  }
 })();
