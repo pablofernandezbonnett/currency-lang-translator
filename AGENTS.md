@@ -2,20 +2,19 @@
 
 ## Project
 
-`currency-lang-translator` is a Chrome Manifest V3 extension that converts detected prices in the DOM into the user's selected currency.
+`currency-lang-translator` is a Manifest V3 extension for Chrome, Firefox, and Safari on macOS. It converts detected prices in the DOM into the user's selected currency.
 
 When working in this repo, robustness comes before feature creep. If something fails, the correct behavior is to degrade safely and leave the original page intact.
 
 ## Real stack
 
 - Plain JavaScript, no TypeScript, no bundler, no transpiler
-- Chrome Extension Manifest V3
-- `content.js` for reading and mutating page DOM on `http/https` pages
-- `background.js` as the service worker for network calls, rate limiting, caching, and serialized statistics
-- `popup.html` + `popup.js` for manual configuration
-- `utils.js` for small shared helpers
-- `chrome.storage.sync` for user settings and stats
-- `chrome.storage.local` for service-worker cache snapshots
+- Chrome uses `background-worker.js` to load the shared `utils.js` and `background.js`. Firefox and Safari use the shared scripts in a background page.
+- `content.js` detects and updates prices on supported pages.
+- `background.js` handles network calls, rate limiting, caching, and serialized statistics.
+- `popup.html` + `popup.js` handle manual actions and settings.
+- `utils.js` provides shared helpers and selects `browser` with a `chrome` fallback.
+- Use `extensionApi.storage.sync` for settings and stats and `extensionApi.storage.local` for rate-cache snapshots.
 
 Do not assume missing tooling. Before proposing Vite, E2E tests, or large refactors, verify that they are actually needed for the requested change.
 
@@ -27,7 +26,8 @@ Do not assume missing tooling. Before proposing Vite, E2E tests, or large refact
 
 ## Repo map
 
-- [manifest.json](manifest.json): permissions, hosts, popup, content script, and service worker
+- [manifest.json](manifest.json): permissions, hosts, popup, content scripts, and background entry points
+- [background-worker.js](background-worker.js): Chrome service-worker entry point
 - [content.js](content.js): text/currency detection, observers, and DOM mutation
 - [background.js](background.js): exchange-rate fetches, persisted cache, serialized statistics, and cross-context messaging
 - [popup.html](popup.html): popup UI
@@ -47,7 +47,7 @@ Do not assume missing tooling. Before proposing Vite, E2E tests, or large refact
 ### 2. Cross-context contracts
 
 - All popup, content script, and background communication must go through explicit messages.
-- If a `chrome.runtime.onMessage.addListener(...)` handler responds asynchronously, it must `return true`.
+- If an `extensionApi.runtime.onMessage.addListener(...)` handler uses `sendResponse` asynchronously, it must `return true`.
 - When changing an `action` name or message payload, review every sender and receiver across all 3 contexts.
 
 ### 3. DOM robustness
@@ -88,34 +88,39 @@ Do not assume missing tooling. Before proposing Vite, E2E tests, or large refact
 
 ## Recommended work flow
 
-1. Read `manifest.json` and every file you are going to touch.
+1. Read the files you will change. Check `manifest.json` when the change affects script loading, permissions, or page scope.
 2. If the change crosses contexts, define the message contract first.
 3. Make the smallest patch that fixes the real problem.
 4. Review side effects on rate limiting and DOM duplication.
-5. Validate syntax, then run a manual test with the extension loaded in Chrome.
+5. Follow the validation steps below for the files and behavior affected.
 
-## Minimum validation before closing a task
+## Syntax and manifest validation
 
-At minimum, run syntax checks on the touched JavaScript files:
+For JavaScript changes, run the applicable checks:
 
 ```sh
 node --check content.js
 node --check background.js
+node --check background-worker.js
 node --check popup.js
 node --check utils.js
 ```
 
-If you touch `manifest.json`, also validate that it is still valid JSON.
+If you touch `manifest.json`, check that it still parses as JSON:
+
+```sh
+node -e "JSON.parse(require('node:fs').readFileSync('manifest.json', 'utf8'))"
+```
 
 ## Source of Truth
 
-- `manifest.json` for permissions, script contexts, host access, and extension wiring.
-- `background.js`, `content.js`, `popup.js`, and `utils.js` for runtime behavior and cross-context contracts.
+- `manifest.json` for permissions, script contexts, host access, and browser entry points.
+- `background-worker.js`, `background.js`, `content.js`, `popup.js`, and `utils.js` for runtime behavior and cross-context contracts.
 - `README.md` and this file for product scope, privacy rules, and manual QA expectations.
 
 ## Preferred Skills
 
-- Use `frontend-visual-audit` for popup UX, DOM mutation validation, and browser-facing polish.
+- Use `frontend-visual-audit` for popup layout and interaction polish. For DOM conversion behavior, follow the functional QA below.
 
 ## Preferred MCPs
 
@@ -138,10 +143,10 @@ If you touch `manifest.json`, also validate that it is still valid JSON.
 
 ## Manual QA required for functional changes
 
-Reload the extension in `chrome://extensions` and verify:
+Load or reload the extension in Chrome using the [README installation steps](README.md#installation). For shared runtime, background entry-point, or manifest changes, also check affected flows in Firefox and Safari on macOS. Record any browser you could not check.
 
 1. The popup opens without errors and saves settings.
-2. `Reprocess` works on the active tab.
+2. **Process** works on the active tab and **Clear Cache** restores text that still matches the extension's output.
 3. No page text is sent to external services.
 4. Currency conversion still works on a page with real prices.
 5. No errors appear in either the page console or the service-worker console.
@@ -191,8 +196,7 @@ A change is ready when it:
 - fixes the bug or requested improvement without breaking MV3 flow
 - does not expand permissions or external surface area unnecessarily
 - does not violate the no-page-text-exfiltration rule
-- passes syntax checks
-- passes a reasonable manual test in Chrome
+- passes the syntax and functional checks applicable to the change
 
 ## Incorrect vs Correct
 
